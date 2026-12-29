@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">SystemServerGuard</string>
+    <string-array name="targets">
+        <item>60</item>
+        <item>90</item>
+        <item>120</item>
+    </string-array>
+</resources>

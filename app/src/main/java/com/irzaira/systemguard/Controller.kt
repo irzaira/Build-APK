@@ -35,6 +35,7 @@ class Controller(
     private val upThresh = 0.92
     private val critThresh = 0.70
     private val downThresh = 0.98
+    private val stableThresh = 0.95
     private val utilDownGate = 2.0
     private val tempWarm = 42.0
     private val tempLimit = 45.0
@@ -43,7 +44,11 @@ class Controller(
     private val hystDownS = 15.0
     private val warmupTicks = 3
     private val minFrameDelta = 5
-    private val tickS = 3.0
+    private val normalTickS = 3.0
+    private val fastTickS = 1.0
+    private val fastModeHoldTicks = 4
+    private val jankTriggerCount = 2L
+    private val learnMinTicks = 3
 
     private var lastJ = -1L
     private var lastT = -1L
@@ -53,52 +58,71 @@ class Controller(
     private var utilTicks = -1L
     private var ticks = 0
     private var prevTickTime = 0.0
+    private var stableTicks = 0
+    private var fastTicksRemaining = 0
+    private var learnedFloor = 0.0
 
     private val snapFile = File(ctx.filesDir, "pgstab_snapshot.json")
+    private val learnedFile = File(ctx.filesDir, "pgstab_learned_${targetFps}.txt")
 
     fun cancel() { stop.set(true) }
 
+    private fun loadLearned() {
+        try {
+            if (learnedFile.exists()) {
+                learnedFloor = learnedFile.readText().trim().toDoubleOrNull() ?: 0.0
+            }
+        } catch (_: Exception) { learnedFloor = 0.0 }
+    }
+
+    private fun saveLearned() {
+        try { learnedFile.writeText(learnedFloor.toString()) } catch (_: Exception) {}
+    }
+
     fun runLoop() {
-        if (!Shell.isRoot()) {
-            onLog("[-] root required (Magisk)")
-            return
+        if (!Shell.isRoot()) { onLog("[-] root required (Magisk)"); return }
+        loadLearned()
+        if (learnedFloor > 0.0) {
+            floor = maxOf(floor, learnedFloor)
+            onLog("[*] learned floor loaded: ${pct(floor)}")
         }
         val spec = discover()
         onLog("[*] prime=${spec.prime} gpu=${spec.gpu?.type ?: "none"} cpus=${spec.cpu.size}")
 
         onLog("[*] waiting for PUBG...")
-        var pkg: String? = null
-        var pid: String? = null
+        var pkg = ""
+        var pid = ""
         val t0 = System.currentTimeMillis()
         while (!stop.get() && System.currentTimeMillis() - t0 < 1_800_000) {
             val p = findPubg()
             if (p != null) { pkg = p.first; pid = p.second; break }
             try { Thread.sleep(2000) } catch (e: InterruptedException) { return }
         }
-        if (pkg == null) { onLog("[-] timeout"); return }
+        if (pkg.isEmpty()) { onLog("[-] timeout"); return }
         onLog("[+] $pkg pid=$pid")
 
         snapshot()
         applyStatic(spec)
-        pinProcess(pid!!, spec)
+        pinProcess(pid, spec)
         applyFloor(spec, floor)
-        resetCounters(pkg!!)
-        onLog("[+] static ok floor=${(floor * 100).toInt()}%")
+        resetCounters(pkg)
+        onLog("[+] static ok floor=${pct(floor)}")
 
         prevTickTime = nowSec()
         while (!stop.get()) {
-            try { Thread.sleep((tickS * 1000).toLong()) } catch (e: InterruptedException) { break }
+            val sleepS = if (fastTicksRemaining > 0) { fastTicksRemaining--; fastTickS } else normalTickS
+            try { Thread.sleep((sleepS * 1000).toLong()) } catch (e: InterruptedException) { break }
             if (stop.get()) break
             val cur = findPubg()
             if (cur == null) { onLog("[*] PUBG exit"); break }
             if (cur.second != pid) {
                 onLog("[*] respawn $pid -> ${cur.second}")
                 pid = cur.second
-                resetCounters(pkg!!)
+                resetCounters(pkg)
                 utilT = 0.0; utilTicks = -1L
-                pinProcess(pid!!, spec)
+                pinProcess(pid, spec)
             }
-            tick(pkg!!, pid!!, spec)
+            tick(pkg, pid, spec)
         }
         onLog("[*] restoring...")
         restore()
@@ -172,7 +196,7 @@ class Controller(
             val v = Shell.rd("$p/temp")
             val n = v.toIntOrNull() ?: continue
             val c = if (n > 1000) n / 1000.0 else n.toDouble()
-            if (worst == null || c > worst!!) worst = c
+            if (worst == null || c > worst) worst = c
         }
         return worst
     }
@@ -180,7 +204,7 @@ class Controller(
     private fun sampleBattery(spec: Spec): Pair<Int?, Boolean> {
         val p = spec.paths["battery"] ?: return null to false
         val cap = Shell.rd(p).toIntOrNull()
-        val st = Shell.rd(spec.paths["charging"] ?: "") ?: ""
+        val st = Shell.rd(spec.paths["charging"] ?: "")
         return cap to st.contains("Charging")
     }
 
@@ -211,6 +235,7 @@ class Controller(
 
         val (j, t) = sampleFrames(pkg)
         val dt = if (t >= 0 && lastT >= 0) max(0L, t - lastT) else 0L
+        val dj = if (j >= 0 && lastJ >= 0) max(0L, j - lastJ) else 0L
         if (j >= 0) lastJ = j
         if (t >= 0) lastT = t
 
@@ -223,9 +248,8 @@ class Controller(
             return
         }
 
-        var note = "hold"
         if (dt < minFrameDelta || elapsed <= 0) {
-            note = "no-frames"
+            var note = "no-frames"
             if (temp != null && temp > tempWarm && (now - lastDown) > hystDownS) {
                 floor = max(floorMin, floor - stepDown)
                 lastDown = now
@@ -240,24 +264,66 @@ class Controller(
         val canUp = (temp == null || temp < tempLimit) &&
                     (batt == null || charging || batt > battLow)
 
-        when {
-            fps < targetFps * critThresh -> if (canUp) {
-                floor = min(floorMax, floor + stepUp * 2); lastUp = now; note = "up-crit"
+        var note = "hold"
+        var changed = false
+
+        if (dj >= jankTriggerCount) {
+            fastTicksRemaining = fastModeHoldTicks
+            stableTicks = 0
+            if (canUp) {
+                if (learnedFloor > 0.0 && floor < learnedFloor + 0.05) {
+                    floor = min(floorMax, max(learnedFloor + 0.05, floor + stepUp * 2))
+                    note = "jump-learned"
+                } else {
+                    floor = min(floorMax, floor + stepUp * 2)
+                    note = "jank-up"
+                }
+                lastUp = now
+                changed = true
+            } else {
+                note = "jank-hold"
             }
-            fps < targetFps * upThresh -> if (canUp && (now - lastUp) > hystUpS) {
-                floor = min(floorMax, floor + stepUp); lastUp = now; note = "up"
-            }
-            fps > targetFps * downThresh -> {
-                val thermalDown = temp != null && temp > tempWarm
-                val utilDown = util != null && util < utilDownGate
-                if ((thermalDown || utilDown) && (now - lastDown) > hystDownS) {
-                    floor = max(floorMin, floor - stepDown); lastDown = now; note = "down"
+        } else {
+            when {
+                fps < targetFps * critThresh -> if (canUp) {
+                    floor = min(floorMax, floor + stepUp * 2)
+                    lastUp = now
+                    note = "up-crit"
+                    changed = true
+                }
+                fps < targetFps * upThresh -> if (canUp && (now - lastUp) > hystUpS) {
+                    floor = min(floorMax, floor + stepUp)
+                    lastUp = now
+                    note = "up"
+                    changed = true
+                }
+                fps > targetFps * downThresh -> {
+                    val thermalDown = temp != null && temp > tempWarm
+                    val utilDown = util != null && util < utilDownGate
+                    val roomAbove = learnedFloor == 0.0 || floor > learnedFloor + 0.02
+                    if ((thermalDown || utilDown) && roomAbove && (now - lastDown) > hystDownS) {
+                        floor = max(floorMin, floor - stepDown)
+                        lastDown = now
+                        note = "down"
+                        changed = true
+                    }
                 }
             }
         }
 
-        if (note == "up" || note == "up-crit" || note == "down") applyFloor(spec, floor)
-        log("[${nowStr()}] floor=${pct(floor)} fps=${"%.1f".format(fps)} t=${fmt(temp)} u=${fmt(util)} $note")
+        if (fps >= targetFps * stableThresh && dj < jankTriggerCount) {
+            stableTicks++
+            if (stableTicks >= learnMinTicks && floor > learnedFloor) {
+                learnedFloor = floor
+                saveLearned()
+            }
+        } else {
+            stableTicks = 0
+        }
+
+        if (changed) applyFloor(spec, floor)
+        val lf = if (learnedFloor > 0.0) pct(learnedFloor) else "-"
+        log("[${nowStr()}] floor=${pct(floor)} L=$lf fps=${"%.1f".format(fps)} j=$dj t=${fmt(temp)} u=${fmt(util)} $note")
     }
 
     private fun applyFloor(spec: Spec, ratio: Double) {
